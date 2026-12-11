@@ -1,0 +1,335 @@
+diff --git a/src/dgds/hosts/background-renderer.ts b/src/dgds/hosts/background-renderer.ts
+index 3d8c7f5..b526f98 100644
+--- a/src/dgds/hosts/background-renderer.ts
++++ b/src/dgds/hosts/background-renderer.ts
+@@ -2,6 +2,7 @@
+  * background-renderer.ts — Background drawing, canvas helpers, and resource loaders.
+  */
+ import { buildSpriteCanvas } from './canvas-graphics.ts';
++import { drawSideMirror, stageOffset, wideStageWidth } from './wide-stage.ts';
+ import type { SpriteImageLike } from './canvas-graphics.ts';
+ import { WM_TIMER_MS } from '../scripting/timing.ts';
+ import type { BrowserPresentationPolicy } from './browser-presentation-policy.ts';
+@@ -110,19 +111,61 @@ export const drawBackground = (
+             ? (bkgOcean[bkgOcean.length - 1] ?? null)
+             : (bkgOcean[view.oceanIndex ?? state.dayOceanIndex ?? 0] ?? null);
+     }
++    const stageWidth = wideStageWidth();
++    const offset = stageOffset();
++    const layoutId = view.layoutId ?? state.backgroundId;
++    const layout = layoutId !== undefined ? profile?.layouts?.[layoutId] : undefined;
++    const islandScene = (state.titleState as { island?: boolean } | null | undefined)?.island !== false;
++    const islandX = (layout?.x ?? 0) + (view.x || 0);
++    // Anchor the ocean (moon and its reflection) to the island origin instead
++    // of the fixed screen origin, so the reflection sits through/next to the
++    // island and palm rather than beside them.
++    const oceanShift = 0;
+     if (backgroundScreen) {
+-        context.clearRect(0, 0, 640, 480);
++        context.clearRect(0, 0, stageWidth, 480);
+         const firstImg = backgroundScreen.images[0] as SpriteImageLike | undefined;
+         const bgCanvas = firstImg ? buildSpriteCanvas(firstImg) : null;
+-        if (bgCanvas) context.drawImage(bgCanvas, 0, 0);
++        if (bgCanvas) {
++            const baseX = offset + oceanShift;
++            context.drawImage(bgCanvas, baseX, 0);
++            if (oceanShift > 0) {
++                // Mirror the clean left edge into the gap left of the shifted ocean.
++                context.save();
++                context.translate(offset + oceanShift, 0);
++                context.scale(-1, 1);
++                context.drawImage(bgCanvas, 0, 0, oceanShift, 480, 0, 0, oceanShift, 480);
++                context.restore();
++            } else if (oceanShift < 0) {
++                const gap = -oceanShift;
++                context.save();
++                context.translate(offset + 640, 0);
++                context.scale(-1, 1);
++                context.drawImage(bgCanvas, 640 - gap, 0, gap, 480, 0, 0, gap, 480);
++                context.restore();
++            }
++            if (islandScene && offset > 0) {
++                // Use the clean ocean/sky backdrop for the side bars, never the
++                // island scene itself: mirroring the island edge would duplicate
++                // the palm trunk / raft next to Johnny.
++                let oceanIndex = state.dayOceanIndex ?? 0;
++                if (view.night != null) {
++                    oceanIndex = view.night ? bkgOcean.length - 1 : (view.oceanIndex ?? oceanIndex);
++                } else if (profile?.settings?.time && policy.setting(profile.settings.time, 'original') === 'local') {
++                    const hour = policy.currentHour();
++                    oceanIndex = hour < 6 || hour >= 18 ? bkgOcean.length - 1 : (state.dayOceanIndex ?? 0);
++                }
++                const ocean = bkgOcean[Math.max(0, Math.min(bkgOcean.length - 1, oceanIndex))];
++                const oceanImage = ocean?.images[0] as SpriteImageLike | undefined;
++                const oceanCanvas = oceanImage ? buildSpriteCanvas(oceanImage) : null;
++                drawSideMirror(bgCanvas, context, offset);
++            }
++        }
+     }
+ 
+-    const layoutId = view.layoutId ?? state.backgroundId;
+     presentation.layoutId = layoutId ?? null;
+-    const layout = layoutId !== undefined ? profile?.layouts?.[layoutId] : undefined;
+     if (layout && view.showLayout !== false) {
+         const animation = policy.backgroundState(view.presentationKey || state);
+-        const posX = layout.x + (view.x || 0);
++        const posX = offset + islandX;
+         const posY = view.y || 0;
+         const cloudsSettingKey = profile?.settings?.driftingSprites;
+         const cloudsOn = cloudsSettingKey ? policy.setting(cloudsSettingKey, 'off') === 'on' : false;
+@@ -170,13 +213,13 @@ export const drawBackground = (
+             presentation.cloudX = animation.cloudX;
+             for (const cloud of view.driftingSprites) {
+                 const mirrorShift = cloud.flipX ? 1 : 0;
+-                blit(driftingSprite.source, cloud.frame, cloud.x + mirrorShift + drift, cloud.y, cloud.flipX);
++                blit(driftingSprite.source, cloud.frame, cloud.x + mirrorShift + drift + offset, cloud.y, cloud.flipX);
+             }
+         } else if (driftingSprite) {
+             presentation.cloudCount = state.cloudIdx == null ? 0 : 1;
+             presentation.cloudX = animation.cloudX;
+             if (state.cloudIdx != null) {
+-                blit(driftingSprite.source, state.cloudIdx, animation.cloudX, animation.cloudY);
++                blit(driftingSprite.source, state.cloudIdx, animation.cloudX + offset, animation.cloudY);
+             }
+         }
+ 
+diff --git a/src/dgds/hosts/browser-frame-presenter.ts b/src/dgds/hosts/browser-frame-presenter.ts
+index a892e6d..7469ea2 100644
+--- a/src/dgds/hosts/browser-frame-presenter.ts
++++ b/src/dgds/hosts/browser-frame-presenter.ts
+@@ -3,6 +3,7 @@ import { getCompositionRevision } from './composition-signature.ts';
+ import { drawBackground, resolveBackgroundRenderState } from './background-renderer.ts';
+ import type { BackgroundPresentationReport, BackgroundRenderState } from './background-renderer.ts';
+ import type { BrowserPresentationPolicy } from './browser-presentation-policy.ts';
++import { stageOffset, wideStageWidth } from './wide-stage.ts';
+ import type { LoadedBmpResource } from '../resources/bmp.ts';
+ import type { LoadedScrResource } from '../resources/scr.ts';
+ import type {
+@@ -70,15 +71,17 @@ export const createBrowserFramePresenter = ({
+         throw new TypeError('Browser frame presenter requires contexts and a presentation policy');
+     }
+ 
++    const stageWidth = wideStageWidth();
++    const offset = stageOffset();
+     let lastCompositionRevision: string | null = null;
+     const clear = () => {
+-        context.clearRect(0, 0, 640, 480);
++        context.clearRect(0, 0, stageWidth, 480);
+         lastCompositionRevision = null;
+     };
+     const backgroundState = (state: DgdsRuntimeState): DgdsRuntimeState | TtmRuntimeState =>
+         state.scenes.find((scene) => scene?.state?.bkgScreen)?.state ?? state;
+     const presentBackground = (state: DgdsRuntimeState, viewOf: FrameViewResolver = createFrameViewResolver()) => {
+-        mainContext.clearRect(0, 0, 640, 480);
++        mainContext.clearRect(0, 0, stageWidth, 480);
+         const source = backgroundState(state);
+         const presentation = drawBackground(source, mainContext, presentationPolicy, viewOf(source));
+         backgroundDecorator?.(source, mainContext);
+@@ -94,7 +97,7 @@ export const createBrowserFramePresenter = ({
+             foregroundImage = context.createImageData(w, h);
+         }
+         foregroundImage.data.set(surface.pixels);
+-        context.putImageData(foregroundImage, 0, 0);
++        context.putImageData(foregroundImage, offset, 0);
+     };
+ 
+     const present = (state: DgdsRuntimeState, directive: DgdsPresentationDirective) => {
+@@ -128,7 +131,7 @@ export const createBrowserFramePresenter = ({
+             retainedExternalForeground =
+                 preserveInitialForeground && !hasPresentedForeground && state.surface.bounds == null && !fading;
+             if (!retainedExternalForeground) {
+-                context.clearRect(0, 0, 640, 480);
++                context.clearRect(0, 0, stageWidth, 480);
+                 presentForeground(state.surface);
+                 hasPresentedForeground = true;
+             }
+@@ -153,7 +156,7 @@ export const createBrowserFramePresenter = ({
+ 
+         if (fading) {
+             context.fillStyle = `rgba(0, 0, 0, ${state.fadeOpacity})`;
+-            context.fillRect(0, 0, 640, 480);
++            context.fillRect(0, 0, stageWidth, 480);
+ 
+             if (state.fadingIn) {
+                 state.fadeOpacity -= state.frameDelta / 400;
+diff --git a/src/dgds/hosts/canvas-graphics.ts b/src/dgds/hosts/canvas-graphics.ts
+index 773cbea..daec8cd 100644
+--- a/src/dgds/hosts/canvas-graphics.ts
++++ b/src/dgds/hosts/canvas-graphics.ts
+@@ -1,4 +1,5 @@
+ import { spritePixelReader, type SpriteImageLike } from '../resources/pixel-unpack.ts';
++import { drawSideMirror, stageOffset, wideStageWidth } from './wide-stage.ts';
+ export type { SpriteImageLike } from '../resources/pixel-unpack.ts';
+ 
+ const spriteCanvasCache = new WeakMap<object, HTMLCanvasElement | null>();
+@@ -9,7 +10,7 @@ export const cacheSpriteCanvas = (image: object, canvas: HTMLCanvasElement | nul
+     return canvas;
+ };
+ 
+-const putImagePixels = (image: SpriteImageLike, ctx: CanvasRenderingContext2D): void => {
++const putImagePixels = (image: SpriteImageLike, ctx: CanvasRenderingContext2D, dx = 0, dy = 0): void => {
+     const img = ctx.createImageData(image.width, image.height);
+     const readPixel = spritePixelReader(image);
+     const count = 'palette' in image ? image.buffer.length : image.pixels.length;
+@@ -21,7 +22,7 @@ const putImagePixels = (image: SpriteImageLike, ctx: CanvasRenderingContext2D):
+         img.data[p * 4 + 2] = px.b;
+         img.data[p * 4 + 3] = px.a;
+     }
+-    ctx.putImageData(img, 0, 0);
++    ctx.putImageData(img, dx, dy);
+ };
+ 
+ /**
+@@ -45,11 +46,22 @@ export const buildSpriteCanvas = (image: SpriteImageLike): HTMLCanvasElement | n
+ };
+ 
+ export const drawScreen = (data: { images: readonly SpriteImageLike[] }, context: CanvasRenderingContext2D): void => {
+-    context.canvas.width = 640;
++    // Never shrink the wide stage back to 640: the foreground canvas stays at
++    // the stage width, and a 640px buffer scaled by CSS would misalign the
++    // island/palm from Johnny and the ADS sprites.
++    const width = wideStageWidth();
++    context.canvas.width = width;
+     context.canvas.height = 480;
+     context.fillStyle = 'black';
+-    context.fillRect(0, 0, 640, 480);
++    context.fillRect(0, 0, width, 480);
+ 
+     const first = data.images[0];
+-    if (first) putImagePixels(first, context);
++    if (first) {
++        const offset = stageOffset();
++        putImagePixels(first, context, offset, 0);
++        if (offset > 0) {
++            const sideSource = buildSpriteCanvas(first);
++            if (sideSource) drawSideMirror(sideSource, context, offset);
++        }
++    }
+ };
+diff --git a/src/dgds/hosts/wide-stage.ts b/src/dgds/hosts/wide-stage.ts
+new file mode 100644
+index 0000000..ad2faf3
+--- /dev/null
++++ b/src/dgds/hosts/wide-stage.ts
+@@ -0,0 +1,45 @@
++/**
++ * Optional wide presentation stage.
++ *
++ * The native screen saver sets `window.__JC_STAGE_WIDTH` (in game pixels) so
++ * the untouched 640x480 picture can sit centred on a wider stage. The sides are
++ * filled from the original background canvas itself, mirrored 1:1 — no scaling,
++ * no invented objects, no duplicated island layers. In a normal browser the
++ * value is absent and everything stays at 640, exactly as before.
++ */
++const DEFAULT_STAGE_WIDTH = 640;
++const MAX_STAGE_WIDTH = 1280;
++
++export const wideStageWidth = (): number => {
++    // Native screen saver: always the original 4:3 stage. The side area is
++    // filled by the host with a matching gradient, never by mirroring the
++    // scene (mirroring duplicated planes/boats/helicopters at the edges).
++    return 640;
++};
++
++export const stageOffset = (): number => (wideStageWidth() - 640) / 2;
++
++/**
++ * Mirror the left/right `offset` columns of the original 640px background into
++ * the two side bars at exactly 1:1. The source is the background *before* any
++ * island, Johnny or vehicle layers are drawn, so nothing is duplicated.
++ */
++export const drawSideMirror = (
++    source: CanvasImageSource,
++    context: CanvasRenderingContext2D,
++    offset: number,
++): void => {
++    if (offset <= 0) return;
++    // Left bar: source x=0 is the seam with the untouched picture.
++    context.save();
++    context.translate(offset, 0);
++    context.scale(-1, 1);
++    context.drawImage(source, 0, 0, offset, 480, 0, 0, offset, 480);
++    context.restore();
++    // Right bar: source x=640 is the seam with the untouched picture.
++    context.save();
++    context.translate(offset + 640 + offset, 0);
++    context.scale(-1, 1);
++    context.drawImage(source, 640 - offset, 0, offset, 480, 0, 0, offset, 480);
++    context.restore();
++};
+diff --git a/src/games/johnny/browser-app.ts b/src/games/johnny/browser-app.ts
+index 334fb89..fb9ce0e 100644
+--- a/src/games/johnny/browser-app.ts
++++ b/src/games/johnny/browser-app.ts
+@@ -13,6 +13,7 @@ import { createJohnnyStoryController } from './story-controller.ts';
+ import { runJohnnySequenceTransition } from './ui/transitions.ts';
+ import { runJohnnyWalk, runJohnnyPose } from './walking.ts';
+ import { createJohnnySelectionPresenter } from './island-presenter.ts';
++import { wideStageWidth } from '../../dgds/hosts/wide-stage.ts';
+ import { bandForGag, gagFacts } from './story-steps.ts';
+ import { setupSaverMode } from './ui/saver-mode.ts';
+ import { getSharedPreferencesStore, type PreferencesStore } from './state/preferences-store.ts';
+@@ -62,6 +63,12 @@ const resolveMountTargets = ({
+     if (!isCanvasElement(mainCanvas) || !isCanvasElement(canvas)) {
+         throw new TypeError('Johnny Castaway requires #mainCanvas and #canvas elements');
+     }
++    const stageWidth = wideStageWidth();
++    mainCanvas.width = stageWidth;
++    mainCanvas.height = 480;
++    canvas.width = stageWidth;
++    canvas.height = 480;
++
+     const titlePicture = doc.getElementById('start-title-picture');
+     const dataErrorOverlay = doc.getElementById('data-error');
+     const filePicker = doc.getElementById('file-picker');
+diff --git a/src/games/johnny/ui/settings/viewport-scaler.ts b/src/games/johnny/ui/settings/viewport-scaler.ts
+index a919697..b51cd61 100644
+--- a/src/games/johnny/ui/settings/viewport-scaler.ts
++++ b/src/games/johnny/ui/settings/viewport-scaler.ts
+@@ -12,6 +12,7 @@ import {
+ import type { ScaleMode } from '../../state/preferences-store.ts';
+ import type { JohnnyUIState } from '../../state/ui-events.ts';
+ import { ownerDoc, ownerWin } from '../dom-context.ts';
++import { wideStageWidth } from '../../../../dgds/hosts/wide-stage.ts';
+ 
+ interface ViewportScalingOptions {
+     crtActive?: boolean;
+@@ -52,7 +53,7 @@ export function applyScaling(mode: string, fullView: boolean, options: ViewportS
+     const root = resolvedDoc.getElementById('root');
+     if (!root) return;
+ 
+-    const width = 640;
++    const width = wideStageWidth();
+     const height = 480;
+     const dpr = resolvedWin.devicePixelRatio || 1;
+     let automatic = mode === 'auto';
+@@ -121,17 +122,17 @@ export function applyScaling(mode: string, fullView: boolean, options: ViewportS
+ 
+     // Reset basics
+     root.style.transform = 'none';
+-    root.style.width = '640px';
++    root.style.width = `${width}px`;
+     root.style.height = '480px';
+     root.style.top = deck ? `${centerY}px` : '50%';
+     root.style.left = deck ? `${centerX}px` : '50%';
+     root.style.marginTop = '-240px';
+-    root.style.marginLeft = '-320px';
++    root.style.marginLeft = `${-width / 2}px`;
+     root.style.imageRendering = 'auto';
+ 
+     Array.from(root.getElementsByTagName('canvas')).forEach((c) => {
+         c.style.imageRendering = 'auto';
+-        c.style.width = '640px';
++        c.style.width = `${width}px`;
+         c.style.height = '480px';
+     });
+ 
+@@ -161,7 +162,7 @@ export function applyScaling(mode: string, fullView: boolean, options: ViewportS
+                     c.style.imageRendering = 'pixelated';
+                 });
+             }
+-            root.style.marginLeft = `${-320 + deviceSnapOffset(centerX - 320 * scale, dpr)}px`;
++            root.style.marginLeft = `${-width / 2 + deviceSnapOffset(centerX - (width / 2) * scale, dpr)}px`;
+             root.style.marginTop = `${-240 + deviceSnapOffset(centerY - 240 * scale, dpr)}px`;
+         } else smoothScale = scale;
+     } else if (mode === 'freeform') {

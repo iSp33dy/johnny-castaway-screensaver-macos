@@ -1,0 +1,6 @@
+johnny_web/
+johnny-floppy.zip
+build/
+dist/
+assets/
+*.o
